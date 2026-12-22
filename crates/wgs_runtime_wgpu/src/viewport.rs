@@ -8,3 +8,9 @@ pub struct Viewport {
     pub min_depth: f32,
     pub max_depth: f32,
 }
+
+impl Viewport {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x <= self.x + self.width && y >= self.y && y <= self.y + self.height
+    }
+}

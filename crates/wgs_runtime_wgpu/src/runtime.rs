@@ -16,6 +16,7 @@ pub struct Runtime<'w> {
     #[cfg(not(target_arch = "wasm32"))]
     captured_callback: Option<(Viewport, Box<dyn FnOnce(&mut Self, u32, u32, Vec<u8>)>)>,
     device: wgpu::Device,
+    error_scope: Option<wgpu::ErrorScopeGuard>,
     height: f32,
     #[cfg(not(target_arch = "wasm32"))]
     is_capture_supported: bool,
@@ -146,6 +147,7 @@ impl RuntimeExt for Runtime<'_> {
                 label: Some("Render Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -155,6 +157,7 @@ impl RuntimeExt for Runtime<'_> {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
 
             if let Some(viewport) = &self.viewport {
@@ -172,10 +175,8 @@ impl RuntimeExt for Runtime<'_> {
 
             render_pass.set_bind_group(UNIFORM_GROUP_ID, &self.uniform_bind_group, &[]);
 
-            let mut index = 1;
-            for (_, bind_group) in &self.texture_bind_groups {
+            for (index, (_, bind_group)) in (1..).zip(self.texture_bind_groups.iter()) {
                 render_pass.set_bind_group(index, bind_group, &[]);
-                index += 1;
             }
 
             render_pass.draw(0..3, 0..1);
@@ -275,7 +276,7 @@ impl<'w> Runtime<'w> {
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn new<W>(w: W, wgs: WgsData, viewport: Option<Viewport>) -> Result<Self>
     where
-        W: wgpu::WindowHandle + 'w,
+        W: wgpu::DisplayAndWindowHandle + 'w,
     {
         let instance = init_instance();
 
@@ -293,10 +294,11 @@ impl<'w> Runtime<'w> {
     ) -> Result<Self> {
         let (surface_configuration, device, queue) = init_adapter(&instance, &surface).await?;
 
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            device.push_error_scope(wgpu::ErrorFilter::Validation);
-        }
+        // #[cfg(not(target_arch = "wasm32"))]
+        // {
+        let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        // }
+        let error_scope = Some(error_scope);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
 
@@ -319,6 +321,7 @@ impl<'w> Runtime<'w> {
             #[cfg(not(target_arch = "wasm32"))]
             captured_callback: None,
             device,
+            error_scope,
             height: 0.0,
             #[cfg(not(target_arch = "wasm32"))]
             is_capture_supported: surface_configuration
@@ -386,7 +389,7 @@ impl<'w> Runtime<'w> {
                 }
             }
 
-            surface_texture.present();
+            self.queue.present(surface_texture);
         }
 
         Ok(())
@@ -404,7 +407,25 @@ impl<'w> Runtime<'w> {
             bail!("Non-finished wgpu::SurfaceTexture found.")
         }
 
-        let surface_texture = self.surface.get_current_texture()?;
+        let surface_texture = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                bail!("Timed out while acquiring the surface texture.")
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                bail!("The surface is occluded.")
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                bail!("The surface configuration is outdated.")
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                bail!("The surface has been lost.")
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                bail!("A validation error occurred while acquiring the surface texture.")
+            }
+        };
 
         self.surface_texture = Some(surface_texture);
 
@@ -438,13 +459,15 @@ impl<'w> Runtime<'w> {
         self.device.limits().max_bind_groups
     }
 
-    /// Pops an error scope from [`wgpu::Device`]. [Read more](wgpu::Device::pop_error_scope).
+    /// Pops an error scope. [Read more](wgpu::ErrorScopeGuard::pop).
     pub fn pop_error_scope(&mut self) -> Option<wgpu::Error> {
-        let error_scope = futures::executor::block_on(self.device.pop_error_scope());
+        let error_scope = self.error_scope.take()?;
 
-        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let error = futures::executor::block_on(error_scope.pop());
 
-        error_scope
+        self.error_scope = Some(self.device.push_error_scope(wgpu::ErrorFilter::Validation));
+
+        error
     }
 
     /// Renders other stuff on the target surface besides the wgs content.
@@ -492,7 +515,7 @@ impl<'w> Runtime<'w> {
         viewport: &Viewport,
         raw_width: u32,
         raw_height: u32,
-        image_texture: wgpu::ImageCopyTexture<'_>,
+        image_texture: wgpu::TexelCopyTextureInfo<'_>,
     ) -> Result<(u32, u32, Vec<u8>)> {
         if !self.is_capture_supported {
             bail!("Capture is not supported.")
@@ -522,9 +545,9 @@ impl<'w> Runtime<'w> {
             mapped_at_creation: false,
         });
 
-        let image_buffer = wgpu::ImageCopyBuffer {
+        let image_buffer = wgpu::TexelCopyBufferInfo {
             buffer: &output_buffer,
-            layout: wgpu::ImageDataLayout {
+            layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(align_width),
                 rows_per_image: None,
@@ -559,14 +582,14 @@ fn align_up(num: u32, align: u32) -> u32 {
 fn build_pipeline(
     shader_frag: &str,
     shader_vert: &str,
-    bind_group_layouts: &[&wgpu::BindGroupLayout],
+    bind_group_layouts: &[Option<&wgpu::BindGroupLayout>],
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
 ) -> Result<wgpu::RenderPipeline> {
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("Pipeline Layout"),
         bind_group_layouts,
-        push_constant_ranges: &[],
+        immediate_size: 0,
     });
 
     let fs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -584,20 +607,20 @@ fn build_pipeline(
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
             module: &vs_module,
-            entry_point: "main",
+            entry_point: Some("main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             buffers: &[],
         },
         fragment: Some(wgpu::FragmentState {
             module: &fs_module,
-            entry_point: "main",
+            entry_point: Some("main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(format.into())],
         }),
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     });
 
@@ -630,14 +653,14 @@ fn create_texture(
     });
 
     queue.write_texture(
-        wgpu::ImageCopyTexture {
+        wgpu::TexelCopyTextureInfo {
             texture: &texture,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
         buffer,
-        wgpu::ImageDataLayout {
+        wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(4 * width),
             rows_per_image: Some(height),
@@ -679,7 +702,7 @@ fn create_texture(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::Sampler(&sampler),
+                resource: wgpu::BindingResource::Sampler(sampler),
             },
         ],
         label: Some("Bind Group"),
@@ -692,46 +715,43 @@ async fn init_adapter<'w>(
     instance: &wgpu::Instance,
     surface: &wgpu::Surface<'w>,
 ) -> Result<(wgpu::SurfaceConfiguration, wgpu::Device, wgpu::Queue)> {
-    if let Some(adapter) = instance
+    let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(surface),
             ..wgpu::RequestAdapterOptions::default()
         })
-        .await
-    {
-        let adapter_features = adapter.features();
+        .await?;
 
-        let surface_configuration = init_surface_configuration(&surface, &adapter);
+    let adapter_features = adapter.features();
 
-        let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("Device Descriptor"),
-                    required_features: adapter_features & wgpu::Features::default(),
-                    #[cfg(target_arch = "wasm32")]
-                    required_limits: wgpu::Limits::downlevel_webgl2_defaults(),
-                    #[cfg(not(target_arch = "wasm32"))]
-                    required_limits: wgpu::Limits::downlevel_defaults(),
-                    memory_hints: wgpu::MemoryHints::default(),
-                },
-                None,
-            )
-            .await?;
+    let surface_configuration = init_surface_configuration(surface, &adapter);
 
-        Ok((surface_configuration, device, queue))
-    } else {
-        bail!("No adapters are found that suffice all the 'hard' options.")
-    }
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            label: Some("Device Descriptor"),
+            required_features: adapter_features & wgpu::Features::default(),
+            #[cfg(target_arch = "wasm32")]
+            required_limits: wgpu::Limits::downlevel_webgl2_defaults(),
+            #[cfg(not(target_arch = "wasm32"))]
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+        })
+        .await?;
+
+    Ok((surface_configuration, device, queue))
 }
 
 fn init_instance() -> wgpu::Instance {
-    let backends = wgpu::util::backend_bits_from_env().unwrap_or_else(wgpu::Backends::all);
+    let backends = wgpu::Backends::from_env().unwrap_or_else(wgpu::Backends::all);
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends,
         flags: wgpu::InstanceFlags::debugging(),
-        dx12_shader_compiler: wgpu::Dx12Compiler::default(),
-        gles_minor_version: wgpu::Gles3MinorVersion::Automatic,
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+        backend_options: wgpu::BackendOptions::from_env_or_default(),
+        display: None,
     });
 
     instance
@@ -750,7 +770,7 @@ fn init_surface(
 #[cfg(not(target_arch = "wasm32"))]
 fn init_surface<'w, W>(instance: &wgpu::Instance, w: W) -> Result<wgpu::Surface<'w>>
 where
-    W: wgpu::WindowHandle + 'w,
+    W: wgpu::DisplayAndWindowHandle + 'w,
 {
     let surface = instance.create_surface(w)?;
 
@@ -761,7 +781,7 @@ fn init_surface_configuration(
     surface: &wgpu::Surface,
     adapter: &wgpu::Adapter,
 ) -> wgpu::SurfaceConfiguration {
-    let swapchain_capabilities = surface.get_capabilities(&adapter);
+    let swapchain_capabilities = surface.get_capabilities(adapter);
 
     let format = swapchain_capabilities.formats[0];
 
@@ -769,7 +789,7 @@ fn init_surface_configuration(
         .usages
         .contains(wgpu::TextureUsages::COPY_SRC);
 
-    let config = if let Some(mut config) = surface.get_default_config(adapter, 0, 0) {
+    if let Some(mut config) = surface.get_default_config(adapter, 0, 0) {
         if is_capture_supported {
             config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
@@ -785,6 +805,7 @@ fn init_surface_configuration(
                 wgpu::TextureUsages::RENDER_ATTACHMENT
             },
             format,
+            color_space: wgpu::SurfaceColorSpace::Srgb,
             width: 0,
             height: 0,
             present_mode: wgpu::PresentMode::AutoVsync,
@@ -792,9 +813,7 @@ fn init_surface_configuration(
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             view_formats: vec![format],
         }
-    };
-
-    config
+    }
 }
 
 fn prepare_wgs(
@@ -831,16 +850,16 @@ fn prepare_wgs_pipeline(
     texture_bind_groups: &Vec<(wgpu::BindGroupLayout, wgpu::BindGroup)>,
     uniform_bind_group_layout: &wgpu::BindGroupLayout,
 ) -> Result<wgpu::RenderPipeline> {
-    let mut bind_group_layouts = vec![uniform_bind_group_layout];
+    let mut bind_group_layouts = vec![Some(uniform_bind_group_layout)];
     for (layout, _) in texture_bind_groups {
-        bind_group_layouts.push(layout);
+        bind_group_layouts.push(Some(layout));
     }
 
     let shader_frag = concat_shader_frag(&wgs.frag(), wgs.textures_ref().len());
 
     let pipeline = build_pipeline(
         &shader_frag,
-        &shader_vert,
+        shader_vert,
         &bind_group_layouts,
         device,
         format,
@@ -863,7 +882,7 @@ fn prepare_wgs_textures(
 
     textures
         .iter()
-        .map(|(width, height, data)| create_texture(device, queue, sampler, *width, *height, &data))
+        .map(|(width, height, data)| create_texture(device, queue, sampler, *width, *height, data))
         .collect()
 }
 
@@ -953,10 +972,10 @@ async fn view_into_buffer(
 
     slice.map_async(wgpu::MapMode::Read, move |v| sender.send(v).unwrap());
 
-    device.poll(wgpu::Maintain::Wait);
+    device.poll(wgpu::PollType::wait_indefinitely())?;
 
-    if let std::result::Result::Ok(_) = receiver.await {
-        let buffer_view = slice.get_mapped_range();
+    if receiver.await.is_ok() {
+        let buffer_view = slice.get_mapped_range()?;
 
         let buffer = trim_image_buffer(
             viewport,

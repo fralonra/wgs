@@ -21,7 +21,7 @@ opt-level = 'z'
 anyhow = "1.0"
 bytemuck = { version = "1.12", features = ["derive"] }
 futures = "0.3"
-wgpu = "22.1"
+wgpu = "30.0"
 wgs_core = { version = "0.1", path = "../wgs_core" }
 wgs_runtime_base = { version = "0.1", path = "../wgs_runtime_base" }
 
@@ -32,7 +32,7 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 wasm-timer = "0.2"
 web-sys = { version = "0.3", features = ["HtmlCanvasElement"] }
-wgpu = { version = "0.16", features = ["webgl"] }
+wgpu = { version = "30.0", features = ["webgl"] }
 
 [dev-dependencies]
 winit = "0.30"
