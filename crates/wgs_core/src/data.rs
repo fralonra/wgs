@@ -9,7 +9,7 @@ use std::io;
 pub struct WgsData {
     meta: Meta,
     frag: NullString,
-    #[br(count = meta.texture_count)]
+    #[br(args { count: meta.texture_count.into() })]
     textures: Vec<Texture>,
 }
 

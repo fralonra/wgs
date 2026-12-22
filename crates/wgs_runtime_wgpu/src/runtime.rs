@@ -11,10 +11,12 @@ const DATA_PER_PIXEL: u32 = 4;
 const U8_SIZE: u32 = std::mem::size_of::<u8>() as u32;
 const UNIFORM_GROUP_ID: u32 = 0;
 
+type FnCapturedCallback = dyn FnOnce(&mut Runtime, u32, u32, Vec<u8>);
+
 /// The wgpu wgs runtime.
 pub struct Runtime<'w> {
     #[cfg(not(target_arch = "wasm32"))]
-    captured_callback: Option<(Viewport, Box<dyn FnOnce(&mut Self, u32, u32, Vec<u8>)>)>,
+    captured_callback: Option<(Viewport, Box<FnCapturedCallback>)>,
     device: wgpu::Device,
     error_scope: Option<wgpu::ErrorScopeGuard>,
     height: f32,
@@ -495,7 +497,7 @@ impl<'w> Runtime<'w> {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn request_capture_image<F>(&mut self, viewport: &Viewport, f: F)
     where
-        F: FnOnce(&mut Self, u32, u32, Vec<u8>) + 'static,
+        F: FnOnce(&mut Runtime, u32, u32, Vec<u8>) + 'static,
     {
         if !self.is_capture_supported {
             return;
@@ -746,15 +748,13 @@ async fn init_adapter<'w>(
 fn init_instance() -> wgpu::Instance {
     let backends = wgpu::Backends::from_env().unwrap_or_else(wgpu::Backends::all);
 
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends,
         flags: wgpu::InstanceFlags::debugging(),
         memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
         backend_options: wgpu::BackendOptions::from_env_or_default(),
         display: None,
-    });
-
-    instance
+    })
 }
 
 #[cfg(target_arch = "wasm32")]

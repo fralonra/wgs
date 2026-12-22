@@ -4,7 +4,6 @@ version = "0.1.2"
 authors = ["Fralonra <zoronlivingston@gmail.com>"]
 description = "Wgs format wgpu runtime"
 edition = "2021"
-homepage = "https://github.com/fralonra/wgs"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/fralonra/wgs"
@@ -12,10 +11,6 @@ keywords = ["wgs", "wgsl", "graphics", "creative-coding"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
-
-[profile.release]
-lto = true
-opt-level = 'z'
 
 [dependencies]
 anyhow = "1.0"
